@@ -45,26 +45,10 @@ const L2_INV: [u8; 8] = [
 ];
 const C2: u8 = 0b10101000;
 
-extern crate std;
 // -- End affine transformation matrices --
 
-static AFFINE_GFNI: std::sync::OnceLock<Option<GfniPackFn>> = std::sync::OnceLock::new();
-static L1_PACKED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-static L2_INV_PACKED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-
-type GfniPackFn = fn(&[u8; 8]) -> u64;
-
-fn pack_reversed(l: &[u8; 8]) -> u64 {
-    let mut bytes = [0u8; 8];
-    for k in 0..8 {
-        bytes[k] = l[7 - k];
-    }
-    u64::from_le_bytes(bytes)
-}
-
-fn pack_direct(l: &[u8; 8]) -> u64 {
-    u64::from_le_bytes(*l)
-}
+const L1_PACKED: u64 = u64::from_le_bytes(L1);
+const L2_INV_PACKED: u64 = u64::from_le_bytes(L2_INV);
 
 fn scalar_affine_x8(inputs: [u8; 8], l: &[u8; 8], c: u8) -> [u8; 8] {
     inputs.map(|x| {
@@ -88,78 +72,16 @@ unsafe fn gfni_affine_x8_raw(inputs: [u8; 8], matrix_u64: u64) -> [u8; 8] {
     low.to_le_bytes()
 }
 
-/// Detects and caches (once, process-wide) which GFNI byte-packing
-/// convention matches the existing scalar reference, if GFNI is available
-/// at all. Returns None on non-x86_64, no GFNI, or if neither convention
-/// matched — callers must fall back to scalar in that case.
-#[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
-fn gfni_pack_fn() -> Option<GfniPackFn> {
-    *AFFINE_GFNI.get_or_init(|| {
-        if !std::is_x86_feature_detected!("gfni") {
-            return None;
-        }
-        let probe: [u8; 8] = [0x00, 0x01, 0x02, 0x03, 0xAB, 0xCD, 0xEF, 0xFF];
-        let l_probe = &[
-            0b1011_0110u8,
-            0b0110_1001,
-            0b1111_0000,
-            0b0000_1111,
-            0b1010_1010,
-            0b0101_0101,
-            0b1100_0011,
-            0b0011_1100,
-        ];
-        let expected = scalar_affine_x8(probe, l_probe, 0);
-
-        for pack in [pack_reversed as GfniPackFn, pack_direct as GfniPackFn] {
-            let matrix_u64 = pack(l_probe);
-            let got = unsafe { gfni_affine_x8_raw(probe, matrix_u64) };
-            if got == expected {
-                return Some(pack);
-            }
-        }
-        None
-    })
-}
-
-/// Batched GF(2) affine transform over 8 bytes at once, using a
-/// PRE-PACKED matrix constant (computed once, not per call).
-#[allow(unsafe_code)]
-fn gf2_affine_x8_packed(inputs: [u8; 8], packed_matrix_u64: u64, c: u8) -> [u8; 8] {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if gfni_pack_fn().is_some() {
-            let raw = unsafe { gfni_affine_x8_raw(inputs, packed_matrix_u64) };
-            return raw.map(|b| b ^ c);
-        }
-    }
-    // scalar fallback path never uses packed_matrix_u64 — it needs the raw
-    // matrix, handled by callers via scalar_affine_x8 directly (see sbox_x8)
-    unreachable!("gf2_affine_x8_packed called without a valid GFNI path or fallback wiring")
-}
-
-/// Get L1's pre-packed matrix, computing it exactly once.
-fn l1_packed() -> u64 {
-    *L1_PACKED.get_or_init(|| {
-        let pack_fn = gfni_pack_fn().unwrap_or(pack_direct);
-        pack_fn(&L1)
-    })
-}
-
-/// Get L2_INV's pre-packed matrix, computing it exactly once.
-fn l2_inv_packed() -> u64 {
-    *L2_INV_PACKED.get_or_init(|| {
-        let pack_fn = gfni_pack_fn().unwrap_or(pack_direct);
-        pack_fn(&L2_INV)
-    })
-}
-
 fn gf2_affine_x8(inputs: [u8; 8], l: &[u8; 8], packed: u64, c: u8) -> [u8; 8] {
     #[cfg(target_arch = "x86_64")]
     {
-        if gfni_pack_fn().is_some() {
-            return gf2_affine_x8_packed(inputs, packed, c);
+        // TODO: remove once cpufeatures gets support for detecting gfni
+        extern crate std;
+
+        if std::is_x86_feature_detected!("gfni") {
+            let raw = unsafe { gfni_affine_x8_raw(inputs, packed) };
+            return raw.map(|b| b ^ c);
         }
     }
     scalar_affine_x8(inputs, l, c)
@@ -221,6 +143,47 @@ fn sbox3(x: u8) -> u8 {
 // ```
 const INV_SHIFT_ROWS: [usize; 16] = [0, 13, 10, 7, 4, 1, 14, 11, 8, 5, 2, 15, 12, 9, 6, 3];
 
+#[test]
+fn sbox_x8_matches_sboxes_tables() {
+    use crate::consts::SBOXES;
+
+    fn xorshift(mut state: u32) -> u32 {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state
+    }
+
+    let mut seed = 0x1337_u32;
+    for _ in 0..5000 {
+        seed = xorshift(seed);
+        let input = (seed as u64) << 32 | xorshift(seed) as u64;
+        seed = xorshift(seed);
+        let key = (seed as u64) << 32 | xorshift(seed) as u64;
+
+        let x = (input ^ key).to_be_bytes();
+        let s = sbox_x8(input, key);
+
+        // indices 1,4 -> SBOXES[1]; 2,5 -> SBOXES[2]; 3,6 -> SBOXES[3]; 0,7 -> SBOXES[0]
+        // per RFC 3713's F-function sbox assignment
+        let expected = [
+            SBOXES[0][x[0] as usize],
+            SBOXES[1][x[1] as usize],
+            SBOXES[2][x[2] as usize],
+            SBOXES[3][x[3] as usize],
+            SBOXES[1][x[4] as usize],
+            SBOXES[2][x[5] as usize],
+            SBOXES[3][x[6] as usize],
+            SBOXES[0][x[7] as usize],
+        ];
+
+        assert_eq!(
+            s, expected,
+            "mismatch for input={input:#018x} key={key:#018x}"
+        );
+    }
+}
+
 fn aes_subbytes_x8(inputs: [u8; 8]) -> [u8; 8] {
     let mut block = aes::Block::default();
     block[0..8].copy_from_slice(&inputs);
@@ -240,9 +203,9 @@ fn sbox_x8(input: u64, key: u64) -> [u8; 8] {
     x[3] = x[3].rotate_left(1);
     x[6] = x[6].rotate_left(1);
 
-    let x1 = gf2_affine_x8(x, &L1, l1_packed(), C1);
+    let x1 = gf2_affine_x8(x, &L1, L1_PACKED, C1);
     let y = aes_subbytes_x8(x1);
-    let s = gf2_affine_x8(y.map(|b| b ^ C2), &L2_INV, l2_inv_packed(), 0);
+    let s = gf2_affine_x8(y.map(|b| b ^ C2), &L2_INV, L2_INV_PACKED, 0);
 
     [
         s[0],
