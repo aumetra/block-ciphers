@@ -204,6 +204,21 @@ fn sbox3(x: u8) -> u8 {
     sbox0(x.rotate_left(1))
 }
 
+// Derivation Sage code:
+//
+// ```
+// # ShiftRows permutation, derived from S'[r][c] = S[r][(c+r) mod 4]
+// # (column-major state, flat index = row + 4*col)
+// PERM = [0] * 16
+// for r in range(4):
+//     for c in range(4):
+//         PERM[r + 4 * c] = r + 4 * ((c + r) % 4)
+//
+// # inverse permutation, to undo ShiftRows
+// INV = [0] * 16
+// for i, p in enumerate(PERM):
+//     INV[p] = i
+// ```
 const INV_SHIFT_ROWS: [usize; 16] = [0, 13, 10, 7, 4, 1, 14, 11, 8, 5, 2, 15, 12, 9, 6, 3];
 
 fn aes_subbytes_x8(inputs: [u8; 8]) -> [u8; 8] {
